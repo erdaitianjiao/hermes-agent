@@ -51,3 +51,9 @@ def promised_fallbacks(job: dict, chain: Optional[list]) -> Optional[list]:
         return chain
     from awareness.promises import promising  # health: allow PLC0415 -- the scheduler imports this module first
     return promising(chain)
+
+
+def with_held_back(job: dict, response: str) -> str:
+    """*response* and, below it, what the check tells the user without showing it to the model."""
+    held = _module(job).held_back(job) if job.get("builtin") and response.strip() else ""
+    return f"{response}\n\n{held}" if held else response

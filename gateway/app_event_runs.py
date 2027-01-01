@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _SETTLE_SECONDS = 3.0  # a burst arrives over several frames
-_GAP_SECONDS = 60.0  # between two runs of one job, so a busy hour is not one model call for each mail
+_GAP_SECONDS = 20.0  # between two runs of one job, so a busy hour is not one model call for each mail
 _TRIES = 5
 
 _waiting: dict[tuple[str, str], asyncio.Task[None] | None] = {}

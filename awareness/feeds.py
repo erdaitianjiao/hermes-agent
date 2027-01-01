@@ -67,6 +67,7 @@ class Reader:
     def __init__(self, source: str, connection_id: Optional[str], stop: Callable[[], bool]) -> None:
         self.source, self.connection_id, self.stop = source, connection_id, stop
         self.data_use: set[str] = set()
+        self.known: frozenset[str] = frozenset()  # ids an app event brought already: not read again
 
     def __call__(self, tool: str, **arguments: Any) -> dict[str, Any]:
         if self.stop():
@@ -77,7 +78,7 @@ class Reader:
         return _payload(result["data"])
 
 
-def _list(value: Any) -> list[dict[str, Any]]:
+def rows_of(value: Any) -> list[dict[str, Any]]:
     return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else []
 
 
@@ -89,7 +90,7 @@ def _iso(moment: datetime) -> str:
     return moment.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def _epoch(value: Any) -> Optional[float]:
+def epoch(value: Any) -> Optional[float]:
     """Epoch milliseconds, epoch seconds or ISO 8601, as epoch seconds."""
     try:
         number = float(value)
@@ -130,30 +131,49 @@ def _user_wrote_in(read: Reader, thread_id: str) -> bool:
         thread = read("GMAIL_FETCH_MESSAGE_BY_THREAD_ID", user_id="me", thread_id=thread_id)
     except ConnectorReadError as exc:
         return exc.code != "TOOL_NOT_FOUND"  # unknown: let the sorting see it rather than drop it
-    return any("SENT" in (message.get("labelIds") or ()) for message in _list(thread.get("messages")))
+    return any("SENT" in (message.get("labelIds") or ()) for message in rows_of(thread.get("messages")))
 
 
-def _mail(read: Reader, message_id: str, mail: Mapping[str, Any]) -> Item:
+_GOOGLE_RESULT = re.compile(r"^\s*mx\.google\.com;.*?\bdmarc=(\w+)[^;]*?(?:\bheader\.from=([\w.-]+))?\s*(?:;|$)", re.IGNORECASE | re.DOTALL)
+
+
+def sender_check(result: Any, domain: Any) -> str:
+    """What the mail service's own DMARC check says about the sender; no result is never a pass."""
+    if not result:
+        return "not checked"
+    return f"verified {str(domain or '')[:100]}".strip() if str(result).lower() == "pass" else "failed: may be forged"
+
+
+def _header_check(mail: Mapping[str, Any]) -> str:
+    """The same from the headers: Google writes its result above whatever a sender put there."""
+    first = next((str(h.get("value", "")) for h in rows_of(_dict(mail.get("payload")).get("headers"))
+                  if str(h.get("name", "")).lower() == "authentication-results"), "")
+    found = _GOOGLE_RESULT.search(first)
+    return sender_check(*found.groups()) if found else sender_check(None, None)
+
+
+def mail_item(read: Reader, message_id: str, mail: Mapping[str, Any]) -> Item:
     labels = [str(label) for label in mail.get("labelIds") or ()]
     if own := next((reason for label, reason in _OWN_LABELS.items() if label in labels), None):
         return Item(message_id, {}, skip=own)
     headers = {str(h.get("name", "")).lower(): str(h.get("value", ""))
-               for h in _list(_dict(mail.get("payload")).get("headers"))}
-    bulk = "list-unsubscribe" in headers or headers.get("precedence", "").strip().lower() in ("bulk", "list", "junk")
+               for h in rows_of(_dict(mail.get("payload")).get("headers"))}
+    bulk = "list-unsubscribe" in headers or "list-id" in headers or headers.get("precedence", "").strip().lower() in ("bulk", "list", "junk")
     if bulk and not (headers.get("in-reply-to") and _user_wrote_in(read, str(mail.get("threadId") or ""))):
         return Item(message_id, {}, skip="newsletter or bulk mail")
     text = mail.get("messageText") or mail.get("snippet") or _dict(mail.get("preview")).get("body") or ""
     return Item(message_id, {
         "from": str(mail.get("sender") or headers.get("from") or "")[:200],
+        "sender_check": mail.get("senderCheck") or _header_check(mail),
         "subject": str(mail.get("subject") or headers.get("subject") or "")[:200],
-        "text": clean_body(str(text))}, at=_epoch(mail.get("internalDate") or mail.get("messageTimestamp")))
+        "text": clean_body(str(text))}, at=epoch(mail.get("internalDate") or mail.get("messageTimestamp")))
 
 
 def _read_mail(read: Reader, message_id: str, listed: Mapping[str, Any]) -> Item:
     if any(label in _OWN_LABELS for label in listed.get("labelIds") or ()):
-        return _mail(read, message_id, listed)
+        return mail_item(read, message_id, listed)
     try:
-        return _mail(read, message_id, read("GMAIL_FETCH_MESSAGE_BY_MESSAGE_ID", user_id="me", message_id=message_id,
+        return mail_item(read, message_id, read("GMAIL_FETCH_MESSAGE_BY_MESSAGE_ID", user_id="me", message_id=message_id,
                                             format="full"))
     except ConnectorReadError as exc:
         if _GONE.search(str(exc)):
@@ -181,7 +201,7 @@ def _mail_since(read: Reader, state: dict[str, Any]) -> Page:
             if token and token == state.pop("page", None):  # a kept page may expire: ask again from the first
                 return _mail_since(read, state)
             raise
-        items += [_mail(read, str(m.get("messageId") or m.get("id")), m) for m in _list(found.get("messages"))]
+        items += [mail_item(read, str(m.get("messageId") or m.get("id")), m) for m in rows_of(found.get("messages"))]
         token = found.get("nextPageToken")
         if not token:
             return Page(items, state["then"])
@@ -203,7 +223,7 @@ def gmail(read: Reader, cursor: Optional[str], since: float) -> Page:
             if _GONE.search(str(exc)):
                 return _mail_since(read, {"query": f"in:inbox after:{int(since)}", "then": _mailbox_position(read)})
             raise
-        records += _list(page.get("history"))
+        records += rows_of(page.get("history"))
         token = page.get("nextPageToken")
         if not token:
             latest = str(page.get("historyId") or cursor)
@@ -212,9 +232,9 @@ def gmail(read: Reader, cursor: Optional[str], since: float) -> Page:
     done = cursor
     for record in records:  # oldest first: the cursor only passes a record whose messages were all read
         try:
-            for message in (_dict(added.get("message")) for added in _list(record.get("messagesAdded"))):
+            for message in (_dict(added.get("message")) for added in rows_of(record.get("messagesAdded"))):
                 message_id = str(message.get("id") or "")
-                if message_id and message_id not in items:
+                if message_id and message_id not in items and message_id not in read.known:
                     items[message_id] = _read_mail(read, message_id, message)
         except ConnectorReadError:
             if done == cursor:
@@ -247,7 +267,7 @@ def _event(event: Mapping[str, Any], now: datetime) -> Optional[Item]:
     if not begins and status != "cancelled":
         return None
     end = _dict(event.get("end"))
-    ends = _epoch(end.get("dateTime") or end.get("date") or begins)
+    ends = epoch(end.get("dateTime") or end.get("date") or begins)
     if ends is not None and ends < now.timestamp() and not event.get("recurrence"):
         return Item(item_id, {}, skip="past event")
     return Item(item_id, {
@@ -255,7 +275,7 @@ def _event(event: Mapping[str, Any], now: datetime) -> Optional[Item]:
         "subject": str(event.get("summary") or "(no title)")[:200],
         "change": "cancelled" if status == "cancelled" else "new or changed",
         "starts": begins, "where": str(event.get("location") or "")[:200],
-        "text": clean_body(str(event.get("description") or ""))}, at=_epoch(event.get("updated")))
+        "text": clean_body(str(event.get("description") or ""))}, at=epoch(event.get("updated")))
 
 
 def _with_series(read: Reader, event: dict[str, Any], known: dict[str, dict[str, Any]]) -> dict[str, Any]:
@@ -295,7 +315,7 @@ def googlecalendar(read: Reader, cursor: Optional[str], since: float) -> Page:
             return googlecalendar(read, json.dumps({"floor": week_ago, "since": week_ago, "restarted": True}), since)
         if not cursor:
             return Page([], json.dumps(state))
-        items += [item for event in _list(page.get("items")) if (item := _event(_with_series(read, event, series), now))]
+        items += [item for event in rows_of(page.get("items")) if (item := _event(_with_series(read, event, series), now))]
         token = page.get("nextPageToken")
         if not token:
             return Page(items, json.dumps({"floor": state["floor"], "since": started}))
@@ -312,7 +332,13 @@ _LOOK_BACK = 86400.0  # never further than this, so a told message is not listed
 def _slack_page(read: Reader, number: int, size: int) -> tuple[list[dict[str, Any]], int]:
     found = _dict(read("SLACK_SEARCH_MESSAGES", query="to:me", sort="timestamp", sort_dir="desc", count=size,
                        page=number).get("messages"))
-    return _list(found.get("matches")), int(_dict(found.get("paging")).get("pages") or 1)
+    return rows_of(found.get("matches")), int(_dict(found.get("paging")).get("pages") or 1)
+
+
+def slack_item(item_id: str, sender: str, channel: str, text: str, at: float, skip: str) -> Item:
+    """*channel* is empty for a direct message."""
+    return Item(item_id, {"from": sender[:200], "where": f"#{channel}"[:200] if channel else "direct message",
+                          "text": clean_body(text)}, skip=skip, at=at)
 
 
 def _slack_cursor(floor: float, newest: float) -> str:
@@ -340,10 +366,9 @@ def slack(read: Reader, cursor: Optional[str], since: float) -> Page:
             newest_seen = max(newest_seen, ts)
             direct = bool(channel.get("is_im") or channel.get("is_mpim"))
             text = str(match.get("text") or "")
-            items.append(Item(f"{channel.get('id')}:{match.get('ts')}", {
-                "from": str(match.get("username") or match.get("user") or "")[:200],
-                "where": "direct message" if direct else f"#{channel.get('name') or ''}"[:200],
-                "text": clean_body(text)}, skip="" if direct or "<@" in text else "not to the user", at=ts))
+            items.append(slack_item(f"{channel.get('id')}:{match.get('ts')}", str(match.get("username") or match.get("user") or ""),
+                                    "" if direct else str(channel.get("name") or ""), text, ts,
+                                    "" if direct or "<@" in text else "not to the user"))
         if number >= pages:
             return Page(items, _slack_cursor(floor, newest_seen))
     return Page(items, f"{floor:.6f} {last:.6f} {number} {newest_seen:.6f}", rest="now")

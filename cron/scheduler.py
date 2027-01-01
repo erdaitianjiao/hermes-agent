@@ -39,7 +39,7 @@ _checkout_root = Path(__file__).resolve().parent.parent
 if str(_checkout_root) not in sys.path:
     sys.path.append(str(_checkout_root))
 
-from cron.builtin import builtin_turn_fields, promised_fallbacks
+from cron.builtin import builtin_turn_fields, promised_fallbacks, with_held_back
 from cron.worker_bootstrap import WORKER_MARKER, finish_worker_boot
 from hermes_constants import get_hermes_home, hermes_home_key
 from hermes_cli.observability.shared_metrics_gateway import note_cron_execution, note_cron_skipped
@@ -2466,7 +2466,7 @@ def run_job(
         result = _run_agent_with_watchdog(
             agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
             worker_state=_worker_state)
-        final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
+        final_response = with_held_back(job, _final_response_from_result(result, job_id, job_name, AIAgent))
         if (setup.fallback_notice and final_response.strip() and not _is_cron_silence_response(final_response)
                 and _cron_failure_marker_error(final_response) is None):
             # Pre-agent provider switch (#74349) rides with the delivered report; silence and the

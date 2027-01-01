@@ -1,6 +1,7 @@
 """App events over the real store, job file and feeds: same items as polling, and nothing told twice."""
 
 import asyncio
+import dataclasses
 import json
 import time
 
@@ -97,4 +98,20 @@ def test_what_the_user_asked_for_goes_to_that_chat_and_private_text_to_no_unprom
     body = asked.run_check({**job, "execution_id": "e1"}).rpartition("\n")[0]
     invoices, issues = json.loads(body)
     assert (invoices["asked"], invoices["events"], invoices["arrived_but_not_read"]) == ("Invoices", [], 1)
-    assert "secret 2" in issues["events"][0]["event"] and "secret 1" not in body
+    assert issues["events"][0]["subject"] == "secret 2" and "secret 1" not in body
+
+
+def test_an_event_with_the_mail_in_it_is_the_item_polling_finds(watched, fire):
+    mail = {"message_id": "m1", "label_ids": ["INBOX"], "sender": "Dana <dana@acme.example>", "subject": "sign today",
+            "message_text": "hello", "message_timestamp": "2027-01-01T08:00:00Z", "link": "https://mail.google.com/x",
+            "auth": {"dmarc": {"result": "pass", "domain": "acme.example"}}}
+    full = dataclasses.replace(event(1), event=mail)
+    unchecked = dataclasses.replace(event(2), event={**mail, "message_id": "m2", "auth": {"spf": {"result": "pass"}}})
+    assert take(full, unchecked)
+    told = fire()["items"]
+    assert watched.calls == [], "the event said it all"
+    assert [(i["sender_check"], i["link"]) for i in told] == [("verified acme.example", mail["link"]), ("not checked", mail["link"])]
+    for number in (1, 2):
+        watched.add(f"m{number}", source="gmail", subject="sign today")
+    store.mark_due([GMAIL])
+    assert fire() is None and watched.calls, "polled later, and not told again"

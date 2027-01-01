@@ -28,7 +28,7 @@ Only what arrives after you turn watching on is read, only from the account you 
 
 ## How it decides
 
-About every 5 minutes Hermes looks for new items. This uses no model. Your own messages, drafts, spam and newsletters are dropped first. A small model then sorts what is left: tell you now, put it in the daily summary, or ignore it. You can pick that model with `hermes model` under **Auxiliary models**, as "Account watching".
+About every 5 minutes Hermes looks for new items, or within seconds when the app reports them (see below). This uses no model. Your own messages, drafts, spam and newsletters are dropped first. A small model then sorts what is left: tell you now, put it in the daily summary, or ignore it. You can pick that model with `hermes model` under **Auxiliary models**, as "Account watching".
 
 Only when something should be told does Hermes run its main model to write the message. That run has no tools, so a message somebody sends you cannot make Hermes do anything. If you want to act on it, reply as in any chat.
 
@@ -47,6 +47,18 @@ awareness:
 The watched accounts themselves are listed under `tools.connectors.watch` in the same file. Use the command above to change them: it also starts and stops the checks.
 
 Messages go to your Inbox, and to your home channel if you set one.
+
+## Hearing about changes within seconds
+
+If your Nous account has app events, turning an account on also asks the app to report changes to Hermes. You do not have to set anything up. A report only makes Hermes read the account right away, through the same filters, sorting and limits, so nothing is told twice.
+
+While reports arrive, Gmail and Google Calendar are checked only about once an hour, as a safety net. If a change was not reported, or there are no app events for your account, Hermes goes back to checking every 5 minutes. Slack keeps its 5-minute check, because only direct messages are reported. Turning the account off also removes the reports Hermes asked for, and no others.
+
+You can also ask for one thing in a chat, such as "tell me when a Linear issue is assigned to me". Hermes always tells you about those, in that chat if it is on a messaging app, otherwise in your Inbox. They wait until quiet hours end unless what you asked for says it is urgent, and they do not count toward the daily limit.
+
+## Which model may read your items
+
+Gmail and Google Calendar text may only go to a model provider that promises not to train on it. Nous Portal does. With another provider Hermes does not send that text to a model: the daily summary only says how many items arrived in which account.
 
 ## Good to know
 

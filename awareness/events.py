@@ -1,13 +1,12 @@
 """What an app event means for Hermes: read a watched account now, or tell a chat what it asked to hear.
 
-For a watched account the event is only the sign that something changed. The account is then read through its
-feed, like at any other check, so an event and a poll give the same item, and the event's own text goes nowhere.
-An event for anything else comes from a trigger the user set up in a chat.
+For a watched account the event becomes the item polling would find, under the same id, so nothing is told twice.
+An event that says too little for that only makes Hermes read the account now. Every item then takes the same way:
+filters, one sorting for the batch, limits and summary. No event starts a model by itself. An event for anything else comes from a trigger the user set up in a chat.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import time
 from datetime import datetime
@@ -16,6 +15,8 @@ from typing import Any
 from agent.memory_provider import spawn_context_thread
 from agent.runtime_scope import bind_profile_scope
 from awareness import asked, consent, store, triggers
+from awareness.event_items import facts, watched_item
+from awareness.feeds import Item
 from cron import jobs
 from gateway.app_events import AppEvent, AppItem, AppItems, AppMissed, AppNotice
 from hermes_constants import get_hermes_home
@@ -45,6 +46,7 @@ class _Batch:
     def __init__(self) -> None:
         self.watched = {account.key: account for account in consent.watched()}
         self.made = {row["id"]: row for row in store.triggers()}
+        self.pushed: list[tuple[str, str, Item, tuple[str, ...]]] = []
         self.changed: set[str] = set()
         self.reread: set[str] = set()
         self.lost: dict[str, str] = {}
@@ -64,12 +66,16 @@ class _Batch:
         row = self.made.get(event.trigger.id)
         if row is None and event.trigger.what != triggers.WHAT:
             self.asked.append(self._told(event.session_key, event.event_id or event.id, event.app, event.trigger.what, {
-                "account": event.account, "event": json.dumps(event.event, ensure_ascii=False) if event.event else "",
+                "account": event.account, **facts(event.event),
                 "could_not_check": ", ".join(part.field for part in event.not_checked)}, event.data_use, event.at))
             return
         # Not one this home kept: a write that was cut off. Reading too many accounts does no harm.
         keys = {row["account"]} if row else {a.key for a in self.watched.values() if a.app == event.app}
-        self.changed |= keys & self.watched.keys()
+        item = watched_item(event.app, event.event) if row else None
+        if item is None:
+            self.changed |= keys & self.watched.keys()
+        elif row and row["account"] in self.watched:
+            self.pushed.append((row["account"], event.app, item, event.data_use))
         if not keys & self.watched.keys():
             logger.debug("app event %s is for an account nobody watches: dropped", event.id)
             self.unwanted.add(event.trigger.id)
@@ -99,13 +105,14 @@ def save(waiting: AppItems) -> list[str]:
     """Keep what *waiting* asks for and return the jobs to run now. An error means that nothing may be confirmed.
     Runs outside a turn, so it binds the home the items are for."""
     with bind_profile_scope(waiting.home or get_hermes_home(), hydrate_secrets=False):
-        batch = _Batch()
-        for item in waiting.items:
-            try:
-                batch.add(item)
-            except (TypeError, ValueError, AttributeError, KeyError):
-                logger.exception("app item %s could not be read and is dropped", item.id)
-        run = _write(batch)
+        with jobs._jobs_lock():  # turning an account off takes it too, so nothing is kept of one just turned off
+            batch = _Batch()
+            for item in waiting.items:
+                try:
+                    batch.add(item)
+                except (TypeError, ValueError, AttributeError, KeyError):
+                    logger.exception("app item %s could not be read and is dropped", item.id)
+            run = _write(batch)
         if batch.unwanted:
             spawn_context_thread(triggers.drop_unwanted, name="app-trigger-cleanup").start()
         return run
@@ -125,12 +132,12 @@ def _write(batch: _Batch) -> list[str]:
         store.mark_due(batch.reread)
     if batch.changed:
         store.mark_due(batch.changed, event=True)
-    if (batch.changed or batch.reread) and (job := consent.find_job()):
+    store.save_pushed(batch.pushed)
+    if (batch.changed or batch.reread or batch.pushed) and (job := consent.find_job()):
         if sum(store.runs("sort", hermes_now().date().isoformat()).values()) < _SORTS_FOR_EVENTS:
             run.append(job["id"])
     if batch.asked:
-        with jobs._jobs_lock():
-            store.save_asked(row for _, row in batch.asked)
-            chats = {row[0]: chat for chat, row in batch.asked}
-            run += [asked.ensure_job(chat) for chat in chats.values()]
+        store.save_asked(row for _, row in batch.asked)
+        chats = {row[0]: chat for chat, row in batch.asked}
+        run += [asked.ensure_job(chat) for chat in chats.values()]
     return run

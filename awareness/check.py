@@ -35,6 +35,7 @@ _DIGEST_ITEMS, _DIGEST_LINES = 40, 160  # shown with their text, then as one sho
 _LINE_CHARS = 120
 _READS_PER_CHECK = 5  # of one account with more new items than one read takes, so that a burst is one sort
 _EVENT_LAG = 900.0  # an item older than this that no event announced: events do not arrive
+_HELD_LINES = 15
 _NOT_READ = "Not read: no model that may read it."
 _ALL = 100_000
 _DIGEST_TEXT = 300
@@ -93,7 +94,9 @@ def _read_account(account: consent.Account, row: Mapping[str, Any], stop: Callab
     page = error = None
     sign_in, started = False, time.time()
     try:
-        page = poll(Reader(account.app or account.key, account.connection_id, stop), account.app or row.get("app"),
+        reader = Reader(account.app or account.key, account.connection_id, stop)
+        reader.known = store.known_ids(account.key)
+        page = poll(reader, account.app or row.get("app"),
                     row.get("cursor"), row.get("last_ok_at") or started)
     except ConnectorReadError as exc:
         error, sign_in = str(exc), exc.sign_in
@@ -208,6 +211,20 @@ def _decide(job: Mapping[str, Any], run_id: str, now: datetime, day: str) -> str
     context = _context(job, mode, batch, problems)
     store.hand_over(run_id, mode, day, batch, [row["account"] for row in problems])
     return context
+
+
+_ARRIVED = {"gmail": "New email", "googlecalendar": "New or changed event", "slack": "New message"}
+
+
+def held_back(job: Mapping[str, Any]) -> str:
+    """For the user alone, written without a model: who sent the items this run's model was not allowed to read."""
+    held = [item for item in store.items("handed", _ALL, str(job.get("execution_id") or "")) if item["data_use"]]
+    if not held or promises.job_route_promises(job):
+        return ""
+    lines = [f"- {_ARRIVED.get(item['app'], 'New in ' + item['app'])} from {item['summary'].get('from') or 'an unknown sender'}"
+             for item in held]
+    more = [f"- and {len(lines) - _HELD_LINES} more"] if len(lines) > _HELD_LINES else []
+    return "\n".join(lines[:_HELD_LINES] + more)
 
 
 def run_data_use(run_id: str) -> set[str]:

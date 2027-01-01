@@ -68,15 +68,16 @@ def _manage(**arguments: Any) -> dict[str, Any]:
     return data
 
 
-def _state(row: Mapping[str, Any]) -> Any:
-    status = row.get("status")
-    return status.get("state") if isinstance(status, dict) else None
-
-
 def _account_name(account: Account) -> str | None:
     """What the trigger tool calls the account: it takes a name, not the connection id."""
     row = next((row for row in PortalConnectorClient().list_accounts() if row["connectionId"] == account.connection_id), {})
     return str(row.get("alias") or row.get("label") or "") or None
+
+
+def _create(kind: str, account_name: str | None) -> str:
+    """The id of a new trigger that belongs to no chat. The one place to change when the gateway has a call for it."""
+    return str(_manage(action="write", type=kind, settings={}, what=WHAT, filter={},
+                       **({"account": account_name} if account_name else {}))["id"])
 
 
 def _set_up(account: Account) -> str:
@@ -86,9 +87,7 @@ def _set_up(account: Account) -> str:
         if (row.get("what") == WHAT and row.get("type") == kind.name and isinstance(agent, dict) and agent.get("is_you")
                 and row.get("account") == name):
             return str(row["id"])  # an earlier try saved it and never heard back
-    made = _manage(action="write", type=kind.name, settings={}, what=WHAT, filter={}, **({"account": name} if name else {}))
-    logger.info("Watched accounts: %s reports changes by itself now (%s)", account.label, _state(made))
-    return str(made["id"])
+    return _create(kind.name, name)
 
 
 def sync(accounts: Iterable[Account]) -> None:

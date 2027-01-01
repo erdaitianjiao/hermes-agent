@@ -71,17 +71,23 @@ def account_row(account: str) -> dict[str, Any]:
     return next(iter(_rows("SELECT * FROM accounts WHERE account=?", account)), {})
 
 
+def _insert(conn: sqlite3.Connection, account: str, app: str, item: Any, data_use: Iterable[str], now: float) -> None:
+    """One ``feeds.Item``, unless its id is here: then it was told, sorted or dropped before."""
+    conn.execute(
+        "INSERT OR IGNORE INTO items (account, item_id, app, state, reason, summary, data_use, happened_at, seen_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?)",
+        (account, item.id, app, "done" if item.skip else "new", item.skip,
+         "{}" if item.skip else json.dumps(item.summary, ensure_ascii=False), json.dumps(sorted(data_use)),
+         item.at or now, now))
+
+
 def commit_check(account: str, page: Any, day: str) -> None:
     """The items of one read and the cursor after them, in one transaction. ``page`` is a ``feeds.Page``.
     A problem already told today stays told, so an account that flaps is reported once a day."""
     now = time.time()
     with _write() as conn:
-        conn.executemany(
-            "INSERT OR IGNORE INTO items (account, item_id, app, state, reason, summary, data_use, happened_at, seen_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?)",
-            [(account, item.id, page.app, "done" if item.skip else "new", item.skip,
-              "{}" if item.skip else json.dumps(item.summary, ensure_ascii=False), json.dumps(sorted(page.data_use)),
-              item.at or now, now) for item in page.items])
+        for item in page.items:
+            _insert(conn, account, page.app, item, page.data_use, now)
         conn.execute(
             "INSERT INTO accounts (account, app, cursor, last_ok_at, last_check_at) VALUES (?,?,?,?,?)"
             " ON CONFLICT(account) DO UPDATE SET app=excluded.app, cursor=excluded.cursor,"
@@ -213,6 +219,20 @@ def mark_due(accounts: Iterable[str], *, event: bool = False) -> None:
         conn.executemany("INSERT INTO push (account, due_at, event_at) VALUES (?,?,?) ON CONFLICT(account) DO UPDATE"
                          " SET due_at=excluded.due_at, event_at=COALESCE(excluded.event_at, event_at)",
                          [(account, now, now if event else None) for account in accounts])
+
+
+def save_pushed(rows: Iterable[tuple[str, str, Any, Iterable[str]]]) -> None:
+    """``(account, app, feeds.Item, data_use)`` each, as its feed would have saved it. Proves that events arrive."""
+    now = time.time()
+    with _write() as conn:
+        for account, app, item, data_use in rows:
+            _insert(conn, account, app, item, data_use, now)
+            conn.execute("INSERT INTO push (account, event_at) VALUES (?,?)"
+                         " ON CONFLICT(account) DO UPDATE SET event_at=excluded.event_at", (account, now))
+
+
+def known_ids(account: str) -> frozenset[str]:
+    return frozenset(row["item_id"] for row in _rows("SELECT item_id FROM items WHERE account=?", account))
 
 
 def read_since(account: str, started: float) -> None:

@@ -14,7 +14,7 @@ def _reader(answer):
     """A ``Reader`` over *answer(tool, arguments)*."""
     read = feeds.Reader("app", None, lambda: False)
     return type("Scripted", (), {"__call__": lambda self, tool, **args: feeds._payload({"data": answer(tool, args)}),
-                                 "data_use": read.data_use})()
+                                 "data_use": read.data_use, "known": frozenset()})()
 
 
 def _kept(page):
