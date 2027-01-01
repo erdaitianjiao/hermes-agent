@@ -11,10 +11,10 @@ import json
 from datetime import datetime
 from typing import Any, Mapping, Sequence
 
-from agent.auxiliary_client import call_llm, extract_content_or_reasoning
+from agent.auxiliary_client import _NOUS_MODEL, call_llm, extract_content_or_reasoning
 from awareness.sort import SYSTEM, TASK, json_reply, rows, verdict
 from hermes_cli.config import load_config_readonly
-from hermes_cli.models import get_nous_recommended_aux_model
+from hermes_cli.models import check_nous_free_tier, get_nous_recommended_aux_model
 
 _TIMEOUT = 90.0
 _MESSAGE_TOKENS = 1500
@@ -35,11 +35,15 @@ def needed(items: Sequence[Mapping[str, Any]]) -> bool:
 
 
 def _model() -> str | None:
-    """The one picked for this task when it is a Nous one, else what the Portal recommends for side tasks."""
+    """The one picked for this task when it is a Nous one, else what the Portal recommends for side tasks, else
+    Nous' usual side model: the main model may be one Nous does not have, or a costly one. None (the main model)
+    only for a free account, which may not use that side model."""
     auxiliary = (load_config_readonly() or {}).get("auxiliary")
     task = auxiliary.get(TASK) if isinstance(auxiliary, dict) else None
     chosen = task.get("model") if isinstance(task, dict) and task.get("provider") == "nous" else None
-    return str(chosen) if chosen else get_nous_recommended_aux_model()
+    if picked := chosen or get_nous_recommended_aux_model():
+        return str(picked)
+    return None if check_nous_free_tier() else _NOUS_MODEL
 
 
 def _ask(system: str, user: str, items: Sequence[Mapping[str, Any]], max_tokens: int) -> str:
