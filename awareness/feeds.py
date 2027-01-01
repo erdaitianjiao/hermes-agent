@@ -40,6 +40,7 @@ class Page:
     cursor: str
     app: str = ""
     data_use: set[str] = field(default_factory=set)
+    rest: str = ""  # what this read left: "now" (go on at once) or "later" (it could not be read yet)
 
 
 def _payload(data: Any) -> dict[str, Any]:
@@ -184,7 +185,7 @@ def _mail_since(read: Reader, state: dict[str, Any]) -> Page:
         token = found.get("nextPageToken")
         if not token:
             return Page(items, state["then"])
-    return Page(items, json.dumps({**state, "page": token}))
+    return Page(items, json.dumps({**state, "page": token}), rest="now")
 
 
 def gmail(read: Reader, cursor: Optional[str], since: float) -> Page:
@@ -218,11 +219,11 @@ def gmail(read: Reader, cursor: Optional[str], since: float) -> Page:
         except ConnectorReadError:
             if done == cursor:
                 raise
-            return Page(list(items.values()), done)
+            return Page(list(items.values()), done, rest="later")
         done = str(record.get("id") or done)
         if len(items) >= _MAX_MESSAGES and record is not records[-1]:
-            return Page(list(items.values()), done)
-    return Page(list(items.values()), done if token else latest)
+            return Page(list(items.values()), done, rest="now")
+    return Page(list(items.values()), done if token else latest, rest="now" if token else "")
 
 
 # --- Google Calendar -----------------------------------------------------------------------------
@@ -299,7 +300,7 @@ def googlecalendar(read: Reader, cursor: Optional[str], since: float) -> Page:
         if not token:
             return Page(items, json.dumps({"floor": state["floor"], "since": started}))
     # More pages than one check reads: the next one goes on with the same question.
-    return Page(items, json.dumps({**state, "query": query, "page": token, "started": started}))
+    return Page(items, json.dumps({**state, "query": query, "page": token, "started": started}), rest="now")
 
 
 # --- Slack ---------------------------------------------------------------------------------------
@@ -345,7 +346,7 @@ def slack(read: Reader, cursor: Optional[str], since: float) -> Page:
                 "text": clean_body(text)}, skip="" if direct or "<@" in text else "not to the user", at=ts))
         if number >= pages:
             return Page(items, _slack_cursor(floor, newest_seen))
-    return Page(items, f"{floor:.6f} {last:.6f} {number} {newest_seen:.6f}")
+    return Page(items, f"{floor:.6f} {last:.6f} {number} {newest_seen:.6f}", rest="now")
 
 
 FEEDS: Mapping[str, Callable[[Reader, Optional[str], float], Page]] = {

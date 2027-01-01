@@ -79,6 +79,7 @@ nous = NousProfile(
     # Measured: Qwen 3.7 Max with markers kept its 1h entry 13 idle minutes (without markers its
     # automatic cache was gone at 4); the catalog lists a cache-write rate for every such model.
     prompt_cache_markers_from_catalog=True,
+    enforces_data_use=True,
 )
 
 register_provider(nous)

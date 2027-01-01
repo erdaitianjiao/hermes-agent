@@ -16,7 +16,7 @@ from agent.redact import redact_sensitive_text
 
 # name -> module with ``run_check(job, cancel_event)``, the pre-check's output, and ``run_data_use(execution_id)``,
 # what the apps that output came from require of the model reading it.
-_CHECKS = {"awareness": "awareness.check"}
+_CHECKS = {"awareness": "awareness.check", "awareness-asked": "awareness.asked"}
 
 
 def validate_builtin(name: Optional[str]) -> Optional[str]:
@@ -43,3 +43,11 @@ def builtin_turn_fields(job: dict) -> dict[str, Any]:
 
 def _module(job: dict) -> Any:
     return importlib.import_module(_CHECKS[validate_builtin(job["builtin"]) or ""])
+
+
+def promised_fallbacks(job: dict, chain: Optional[list]) -> Optional[list]:
+    """*chain* without the providers that may not read what this run was given."""
+    if not chain or not job.get("builtin") or not _module(job).run_data_use(str(job.get("execution_id") or "")):
+        return chain
+    from awareness.promises import promising  # health: allow PLC0415 -- the scheduler imports this module first
+    return promising(chain)

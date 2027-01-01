@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from awareness import consent, feeds, sort
+from awareness import consent, feeds, promises, sort
 from cron import executions
 from hermes_cli.config import save_config
 from tools.connectors.read import ConnectorReadError
@@ -50,6 +50,8 @@ class FakeApps:
 def apps(monkeypatch):
     fake = FakeApps()
     monkeypatch.setattr(feeds, "read_connector", fake.read)
+    monkeypatch.setattr(promises, "aux_route", lambda _task: {"provider": "nous", "model": None})
+    monkeypatch.setattr(promises, "job_route_promises", lambda _job: True)
     save_config({"mcp_servers": {"mail": {"command": "x"}, "mail2": {"command": "x"}},
                  "awareness": {"quiet_start": "00:00", "quiet_end": "00:00", "digest_at": "23:59"}})
     return fake

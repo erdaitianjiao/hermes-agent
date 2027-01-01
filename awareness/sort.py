@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import datetime
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 from agent.auxiliary_client import call_llm, extract_content_or_reasoning
 from hermes_cli.config import load_config_readonly
@@ -52,8 +52,9 @@ def _verdict(answer: Any) -> tuple[str, str]:
     return _STATES[answer[0]], " ".join(str(answer[1] if len(answer) > 1 else "").split())[:160]
 
 
-def sort_items(items: Sequence[Mapping[str, Any]], now: datetime) -> list[tuple[Mapping[str, Any], str, str]]:
-    """``(item, state, reason)`` for every item."""
+def sort_items(items: Sequence[Mapping[str, Any]], now: datetime, route: Optional[Mapping[str, Any]] = None,
+               ) -> list[tuple[Mapping[str, Any], str, str]]:
+    """``(item, state, reason)`` for every item. *route*: the one provider that may read them, when an app said so."""
     rows = [{"id": str(index), "app": item["app"], **item["summary"],
              "received": datetime.fromtimestamp(item["happened_at"], now.tzinfo).isoformat(timespec="minutes")}
             for index, item in enumerate(items)]
@@ -62,7 +63,8 @@ def sort_items(items: Sequence[Mapping[str, Any]], now: datetime) -> list[tuple[
                 {"role": "user", "content": f"Now: {now:%A %Y-%m-%d %H:%M %z}\nItems (JSON):\n```json\n{data}\n```"}]
     try:
         response = call_llm(TASK, messages=messages, max_tokens=1000 + 60 * len(items),
-                            reasoning_config=_reasoning(), data_use={use for item in items for use in item["data_use"]})
+                            reasoning_config=_reasoning(), data_use={use for item in items for use in item["data_use"]},
+                            **({**route, "fallback": False} if route else {}))
         reply = _reply(extract_content_or_reasoning(response))
     except Exception as exc:  # health: allow BLE001 -- any failure sends the batch to the summary
         logger.warning("Watched accounts: sorting %d items failed: %s", len(items), exc)
