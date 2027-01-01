@@ -21,7 +21,7 @@ from __future__ import annotations
 import json
 from typing import Any, Optional
 
-from cron.builtin import pre_check_source
+from cron.builtin import file_message, pre_check_source, ready_message
 from cron.executions import FIRER_FINISHED_STATES, get_execution
 from cron.jobs import EMPTY_PAYLOAD_ERROR, job_payload_is_empty
 from cron.monitor import commit_staged_monitor_state, job_has_monitor
@@ -97,6 +97,11 @@ def run_pre_agent_gates(job: dict, job_id: str, job_name: str, extra_prompt: Opt
             s.logger.info("Job '%s': script produced no output, skipping AI call.", job_name)
             s.note_cron_skipped(job)
             return (True, "", s.SILENT_MARKER, None), None, None
+        # The firer (*staged*) only passes it on: the run that is admitted has the session it belongs in.
+        if ran_ok and staged is None and (message := ready_message(job, output)):
+            s.logger.info("Job '%s' (ID: %s): the check wrote the message itself, no agent run", job_name, job_id)
+            file_message(job, message)
+            return (True, f"# Cron Job: {job_name}\n\n{message}\n", message, None), None, None
     return None, monitor_context, prerun_script
 
 

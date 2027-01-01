@@ -10,15 +10,14 @@ import json
 import logging
 import time
 import uuid
-from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from datetime import time as clock
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 
-from awareness import consent, promises, store, triggers
+from awareness import consent, private, store, triggers
 from awareness.feeds import Page, Reader, poll
-from awareness.sort import TASK, fenced, sort_items
+from awareness.sort import fenced, sort_items
 from cron import jobs
 from cron.prompt_scan import _scan_cron_skill_assembled
 from hermes_cli.config import load_config_readonly
@@ -35,8 +34,6 @@ _DIGEST_ITEMS, _DIGEST_LINES = 40, 160  # shown with their text, then as one sho
 _LINE_CHARS = 120
 _READS_PER_CHECK = 5  # of one account with more new items than one read takes, so that a burst is one sort
 _EVENT_LAG = 900.0  # an item older than this that no event announced: events do not arrive
-_HELD_LINES = 15
-_NOT_READ = "Not read: no model that may read it."
 _ALL = 100_000
 _DIGEST_TEXT = 300
 _WITHHELD = "(left out: it reads like instructions to an assistant)"
@@ -131,22 +128,39 @@ def _note_events(key: str, page: Page, started: float) -> None:
         store.mark_due([key])
 
 
-def _sort_new(now: datetime, day: str) -> None:
+@dataclass(frozen=True)
+class _Draft:
+    """The message the sorting call wrote, and the items it is about."""
+
+    items: frozenset[tuple[str, str]]
+    text: str
+
+
+def _ids(items: Iterable[Mapping[str, Any]]) -> frozenset[tuple[str, str]]:
+    return frozenset((item["account"], item["item_id"]) for item in items)
+
+
+def _sort_new(now: datetime, day: str) -> Optional[_Draft]:
+    draft = None
     for _ in range(_SORTS_PER_CHECK):
         batch = store.items("new", _SORT_BATCH)
         if not batch:
-            return
-        route = promises.aux_route(TASK) if any(item["data_use"] for item in batch) else None
-        if kept_back := [item for item in batch if not promises.readable(item, route is not None)]:
-            store.set_verdicts([(item, "digest", _NOT_READ) for item in kept_back])
-            batch = [item for item in batch if item not in kept_back]
-            if not batch:
-                continue
+            break
         if sum(store.runs("sort", day).values()) >= _SORTS_PER_DAY:
             store.set_verdicts([(item, "digest", "Not sorted.") for item in batch])
             continue
         store.note_run(uuid.uuid4().hex, "sort", day)
-        store.set_verdicts(sort_items(batch, now, route))
+        if private.needed(batch):
+            try:
+                verdicts, text = private.sort_and_write(batch, now)
+            except Exception as exc:  # health: allow BLE001 -- the items wait for the next check, and go nowhere else
+                logger.warning("Watched accounts: %d items wait, Nous could not sort them: %s", len(batch), exc)
+                break
+            draft = _Draft(_ids(item for item, state, _ in verdicts if state == "now"), text)
+        else:
+            verdicts = sort_items(batch, now)
+        store.set_verdicts(verdicts)
+    return draft
 
 
 def shown(value: str) -> str:
@@ -156,11 +170,8 @@ def shown(value: str) -> str:
     return _WITHHELD if flagged else cleaned
 
 
-def _context(job: Mapping[str, Any], mode: str, batch: list[dict[str, Any]], problems: list[dict[str, Any]]) -> str:
+def _context(mode: str, batch: list[dict[str, Any]], problems: list[dict[str, Any]]) -> str:
     labels = consent.names(consent.watched())
-    promised = not any(item["data_use"] for item in batch) or promises.job_route_promises(job)
-    not_read = Counter(labels.get(i["account"], i["app"]) for i in batch if not promises.readable(i, promised))
-    batch = [item for item in batch if promises.readable(item, promised)]
     full = _DIGEST_ITEMS if mode == "digest" else _ALERT_ITEMS
     listed = []
     for item in batch[:full]:
@@ -178,12 +189,17 @@ def _context(job: Mapping[str, Any], mode: str, batch: list[dict[str, Any]], pro
         data.setdefault("also", {}).setdefault(labels.get(item["account"], item["app"]), []).append(shown(line))
     if (more := len(batch) - full - _DIGEST_LINES) > 0:
         data["more_items_not_shown"] = more
-    if not_read:
-        data["arrived_but_not_read"] = dict(not_read)
     if problems:
         data["problems"] = [{"account": labels.get(row["account"], row["account"]), "problem": shown(row["error"] or "")}
                             for row in problems]
-    return f"{fenced(json.dumps(data, ensure_ascii=False, indent=1))}\n{json.dumps({'wakeAgent': True})}"
+    return fenced(json.dumps(data, ensure_ascii=False, indent=1))
+
+
+def told_by(prompt: str, data: str, batch: list[dict[str, Any]]) -> str:
+    """What the pre-check prints: *data* for the run's model, or the finished message when that model may not read it."""
+    if private.needed(batch):
+        return private.ready(private.write(prompt, data, batch))
+    return f"{data}\n{json.dumps({'wakeAgent': True})}"
 
 
 def _digest_due(now: datetime, day: str, set_to: Limits) -> bool:
@@ -196,7 +212,7 @@ def _digest_due(now: datetime, day: str, set_to: Limits) -> bool:
     return bool(oldest) and oldest[0]["happened_at"] < due_at.timestamp()
 
 
-def _decide(job: Mapping[str, Any], run_id: str, now: datetime, day: str) -> str:
+def _decide(run_id: str, now: datetime, day: str, draft: Optional[_Draft]) -> str:
     set_to = limits()
     may_alert = not set_to.quiet(now) and sum(store.runs("alert", day).values()) < set_to.max_alerts
     if not may_alert:
@@ -208,23 +224,16 @@ def _decide(job: Mapping[str, Any], run_id: str, now: datetime, day: str) -> str
         mode, batch = "digest", store.items("digest", _ALL)  # all of it: what is left out today only piles up
     if not batch and not problems:
         return SILENT
-    context = _context(job, mode, batch, problems)
+    if draft and draft.text and not problems and draft.items == _ids(batch):
+        output = private.ready(draft.text)
+    else:
+        try:
+            output = told_by(consent.PROMPT, _context(mode, batch, problems), batch)
+        except Exception as exc:  # health: allow BLE001 -- nothing was handed over, so the next check tries again
+            logger.warning("Watched accounts: %d items wait, Nous could not write about them: %s", len(batch), exc)
+            return SILENT
     store.hand_over(run_id, mode, day, batch, [row["account"] for row in problems])
-    return context
-
-
-_ARRIVED = {"gmail": "New email", "googlecalendar": "New or changed event", "slack": "New message"}
-
-
-def held_back(job: Mapping[str, Any]) -> str:
-    """For the user alone, written without a model: who sent the items this run's model was not allowed to read."""
-    held = [item for item in store.items("handed", _ALL, str(job.get("execution_id") or "")) if item["data_use"]]
-    if not held or promises.job_route_promises(job):
-        return ""
-    lines = [f"- {_ARRIVED.get(item['app'], 'New in ' + item['app'])} from {item['summary'].get('from') or 'an unknown sender'}"
-             for item in held]
-    more = [f"- and {len(lines) - _HELD_LINES} more"] if len(lines) > _HELD_LINES else []
-    return "\n".join(lines[:_HELD_LINES] + more)
+    return output
 
 
 def run_data_use(run_id: str) -> set[str]:
@@ -239,7 +248,8 @@ def run_check(job: Mapping[str, Any], cancel_event: Optional[Any] = None) -> str
         return SILENT
     run_id = str(job.get("execution_id") or uuid.uuid4().hex)
     if kind := store.open_run(run_id):  # the owner of this same fire asks again: the same items, never "nothing"
-        return _context(job, kind, store.items("handed", _ALL, run_id), store.told_by(run_id))
+        batch = store.items("handed", _ALL, run_id)
+        return told_by(consent.PROMPT, _context(kind, batch, store.told_by(run_id)), batch)
     deadline = time.monotonic() + _CHECK_SECONDS
 
     def cancelled() -> bool:
@@ -253,5 +263,4 @@ def run_check(job: Mapping[str, Any], cancel_event: Optional[Any] = None) -> str
     _read_accounts(accounts, lambda: cancelled() or time.monotonic() > deadline, cancelled, day)
     if cancelled():
         return SILENT
-    _sort_new(now, day)
-    return _decide(job, run_id, now, day)
+    return _decide(run_id, now, day, _sort_new(now, day))

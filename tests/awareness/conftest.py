@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from awareness import consent, feeds, promises, sort
+from awareness import consent, feeds, private, sort
 from cron import executions
 from hermes_cli.config import save_config
 from tools.connectors.read import ConnectorReadError
@@ -50,8 +50,7 @@ class FakeApps:
 def apps(monkeypatch):
     fake = FakeApps()
     monkeypatch.setattr(feeds, "read_connector", fake.read)
-    monkeypatch.setattr(promises, "aux_route", lambda _task: {"provider": "nous", "model": None})
-    monkeypatch.setattr(promises, "job_route_promises", lambda _job: True)
+    monkeypatch.setattr(private, "needed", lambda _items: False)  # the way of items no app restricts
     save_config({"mcp_servers": {"mail": {"command": "x"}, "mail2": {"command": "x"}},
                  "awareness": {"quiet_start": "00:00", "quiet_end": "00:00", "digest_at": "23:59"}})
     return fake
@@ -82,7 +81,8 @@ def fire():
         execution = executions.create_execution(job["id"], source="direct")["id"]
         executions.mark_execution_running(execution)
         body, _, gate = run_check({**job, "execution_id": execution}).rpartition("\n")
-        data = json.loads(body) if json.loads(gate)["wakeAgent"] else None
+        gate = json.loads(gate)
+        data = gate.get("message") or json.loads(body) if gate["wakeAgent"] else None
         return data, lambda ok=True: executions.finish_execution(execution, success=ok, error=None if ok else "boom")
 
     def run_and_finish(ok=True):

@@ -56,9 +56,11 @@ While reports arrive, Gmail and Google Calendar are checked only about once an h
 
 You can also ask for one thing in a chat, such as "tell me when a Linear issue is assigned to me". Hermes always tells you about those, in that chat if it is on a messaging app, otherwise in your Inbox. They wait until quiet hours end unless what you asked for says it is urgent, and they do not count toward the daily limit.
 
-## Which model may read your items
+## Which model reads your items
 
-Gmail and Google Calendar text may only go to a model provider that promises not to train on it. Nous Portal does. With another provider Hermes does not send that text to a model: the daily summary only says how many items arrived in which account.
+Gmail and Google Calendar text may only go to a model that does not train on it. Nous Portal can promise that, so for these items one small Nous model both sorts them and writes the message, whatever your main model is. To pick it, run `hermes model`, open **Auxiliary models** and set "Account watching" to a Nous model. If Nous cannot be reached, the items wait; they are never sent to another provider.
+
+Your main model reads such a mail only when you ask about it, for example by replying to the message.
 
 ## Good to know
 

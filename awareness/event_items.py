@@ -69,9 +69,10 @@ def _slack(event: Mapping[str, Any]) -> Optional[Item]:
     if not channel or at is None or not kind:
         return None
     me, direct = _words(event, "connected_as.user_id"), kind in ("im", "mpim")
-    skip = "own message" if me and user == me else "" if direct or (me and f"<@{me}" in text) else "not to the user"
-    sender = _words(event, "sender_name") or user
-    return _with_link(slack_item(f"{channel}:{ts}", f"{sender} (bot)" if event.get("is_bot") is True else sender,
+    # ``sent_by_app`` says nothing: a person who writes through an app has it too. No ``is_bot``: not looked up, so a person.
+    skip = ("own message" if me and user == me else "bot message" if event.get("is_bot") is True
+            else "" if direct or (me and f"<@{me}" in text) else "not to the user")
+    return _with_link(slack_item(f"{channel}:{ts}", _words(event, "sender_name") or user,
                                  "" if direct else _words(event, "channel_name") or channel, text, at, skip), event)
 
 

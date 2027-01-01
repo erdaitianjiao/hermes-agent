@@ -13,11 +13,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
 from awareness import store
-from tools.connectors.event_inbox import event_inbox, inbox_path
-from tools.connectors.gateway.client import ConnectorClient
-from tools.connectors.gateway.errors import ToolGatewayError
-from tools.connectors.gateway.merge import PlannedCall
-from tools.connectors.gateway.names import format_connector_name
+from tools.connectors.app_triggers import TriggerError, _manage, ensure_trigger
 from tools.connectors.portal.client import PortalConnectorClient
 from tools.gateway_skills import token_flags
 
@@ -27,7 +23,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 WHAT = "Hermes watches this account (set up by Hermes, not by a request in chat)"
-_FLAG, _TOOLKIT, _MANAGE = "connector-events", "triggers", "TRIGGERS_MANAGE"
+_FLAG = "connector-events"
 _TRY_AGAIN_SECONDS = 3600.0
 SAFETY_NET_SECONDS = 3600.0
 _EARLY_SECONDS = 60.0  # the job runs every 5 minutes, give or take a tick
@@ -46,48 +42,24 @@ TYPES: Mapping[str, _Type] = {
 }
 
 
-class TriggerRefused(Exception):
-    """The gateway did not do it; the text says why."""
-
-
-def _manage(**arguments: Any) -> dict[str, Any]:
-    call = PlannedCall(0, format_connector_name(_TOOLKIT, _MANAGE), _TOOLKIT, _MANAGE, arguments, chat="none")
-    try:
-        results = ConnectorClient().execute([call])
-    except ToolGatewayError as exc:
-        raise TriggerRefused(f"{exc.code}: {exc}") from exc
-    finally:
-        if arguments["action"] != "read":
-            event_inbox(inbox_path()).ask_again()  # the gateway connects when there is a trigger to hear from
-    result = results[0] if results else {}
-    problem, data = result.get("error") or result.get("notice"), result.get("data")
-    if problem:
-        raise TriggerRefused(f"{problem.get('code')}: {problem.get('message')}")
-    if not isinstance(data, dict) or data.get("saved") is False:
-        raise TriggerRefused(str(data.get("error")) if isinstance(data, dict) else "no answer")
-    return data
-
-
 def _account_name(account: Account) -> str | None:
     """What the trigger tool calls the account: it takes a name, not the connection id."""
     row = next((row for row in PortalConnectorClient().list_accounts() if row["connectionId"] == account.connection_id), {})
     return str(row.get("alias") or row.get("label") or "") or None
 
 
-def _create(kind: str, account_name: str | None) -> str:
-    """The id of a new trigger that belongs to no chat. The one place to change when the gateway has a call for it."""
-    return str(_manage(action="write", type=kind, settings={}, what=WHAT, filter={},
-                       **({"account": account_name} if account_name else {}))["id"])
-
-
 def _set_up(account: Account) -> str:
-    kind, name = TYPES[account.app or ""], _account_name(account)
-    for row in _manage(action="read").get("triggers") or ():
-        agent = row.get("agent")
-        if (row.get("what") == WHAT and row.get("type") == kind.name and isinstance(agent, dict) and agent.get("is_you")
-                and row.get("account") == name):
-            return str(row["id"])  # an earlier try saved it and never heard back
-    return _create(kind.name, name)
+    """The id of the account's trigger. Asking again for the same words gives the one that is there."""
+    return ensure_trigger(TYPES[account.app or ""].name, WHAT, account=_account_name(account)).id
+
+
+def _remove(trigger_id: str) -> None:
+    """The one place to change when ``app_triggers`` has a call for it."""
+    try:
+        _manage(action="delete", id=trigger_id)
+    except TriggerError as exc:
+        if exc.code != "NOT_FOUND":
+            raise
 
 
 def sync(accounts: Iterable[Account]) -> None:
@@ -114,11 +86,10 @@ def drop_unwanted() -> None:
         if row["wanted"]:
             continue
         try:
-            _manage(action="delete", id=row["id"])
+            _remove(row["id"])
         except Exception as exc:  # health: allow BLE001 -- turning an account off already succeeded
-            if not str(exc).startswith("NOT_FOUND"):
-                logger.info("Watched accounts: a trigger could not be removed yet (%s)", exc)
-                continue
+            logger.info("Watched accounts: a trigger could not be removed yet (%s)", exc)
+            continue
         store.drop_trigger(row["id"])
 
 

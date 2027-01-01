@@ -324,11 +324,6 @@ class ProviderProfile:
     # local URL has no clock expiry. Declare it from the upstream's cache contract, not the model name.
     prompt_cache_spec: str | None = field(default=None, kw_only=True)
 
-    # True when a request carrying ``data_use`` (``build_extra_body``) is only served by a model that keeps it:
-    # the route promises no training, and no retention when asked. Content an app marked ``no_training`` and
-    # nobody is watching (watched accounts, app events) goes to no other provider.
-    enforces_data_use: bool = field(default=False, kw_only=True)
-
     # Private replay carriers use a namespaced '<provider>.native_assistant' type
     # in reasoning_details. Only this profile may receive its matching carrier;
     # other providers (including an unregistered fallback) get ordinary details only.

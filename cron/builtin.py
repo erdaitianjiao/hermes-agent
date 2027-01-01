@@ -9,10 +9,14 @@ such a job never has tools, whatever the stored job says: the context is text st
 from __future__ import annotations
 
 import importlib
+import json
 from typing import Any, Optional
 
 from agent.message_metadata import DATA_USE
 from agent.redact import redact_sensitive_text
+from gateway.session_cron import current_execution
+from persistence.conversation.messages import NewMessage
+from persistence_assembly import open_persistence, profile_scope
 
 # name -> module with ``run_check(job, cancel_event)``, the pre-check's output, and ``run_data_use(execution_id)``,
 # what the apps that output came from require of the model reading it.
@@ -41,19 +45,24 @@ def builtin_turn_fields(job: dict) -> dict[str, Any]:
     return {"persist_user_display_metadata": {DATA_USE: sorted(requires)}} if requires else {}
 
 
+def ready_message(job: dict, output: str) -> str:
+    """The finished message of a check whose text the run's model may not read: ``"message"`` in its last line."""
+    if not job.get("builtin"):
+        return ""
+    gate = json.loads(output.strip().rpartition("\n")[2])
+    return str(gate.get("message") or "") if isinstance(gate, dict) else ""
+
+
+def file_message(job: dict, text: str) -> None:
+    """Put *text* into the run's own session, where the Inbox opens it. It keeps what the apps ask of a model that
+    reads it, for the turn that follows when the user answers."""
+    execution = current_execution()
+    if execution is None:
+        return
+    requires = sorted(_module(job).run_data_use(str(job.get("execution_id") or execution[3] or "")))
+    open_persistence(profile_scope()).messages.append(execution[1], NewMessage(
+        role="assistant", content=text, display_metadata={DATA_USE: list(requires)} if requires else None))
+
+
 def _module(job: dict) -> Any:
     return importlib.import_module(_CHECKS[validate_builtin(job["builtin"]) or ""])
-
-
-def promised_fallbacks(job: dict, chain: Optional[list]) -> Optional[list]:
-    """*chain* without the providers that may not read what this run was given."""
-    if not chain or not job.get("builtin") or not _module(job).run_data_use(str(job.get("execution_id") or "")):
-        return chain
-    from awareness.promises import promising  # health: allow PLC0415 -- the scheduler imports this module first
-    return promising(chain)
-
-
-def with_held_back(job: dict, response: str) -> str:
-    """*response* and, below it, what the check tells the user without showing it to the model."""
-    held = _module(job).held_back(job) if job.get("builtin") and response.strip() else ""
-    return f"{response}\n\n{held}" if held else response

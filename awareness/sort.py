@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import datetime
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Mapping, Sequence
 
 from agent.auxiliary_client import call_llm, extract_content_or_reasoning
 from hermes_cli.config import load_config_readonly
@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 TASK = "awareness"
 _STATES = {"needs_now": "now", "digest": "digest", "ignore": "done"}
 _NOT_SORTED = "Not sorted."
-_SYSTEM = """You sort new items from the user's connected accounts (mail, calendar, chat). For each decide ONE of:
+SYSTEM = """You sort new items from the user's connected accounts (mail, calendar, chat). For each decide ONE of:
 - "needs_now": the user would want to know within the hour: a person waiting on them, a meeting moved or
   cancelled soon, a plan for today called off, a security or payment problem, anything time-critical.
 - "digest": worth a line in the next daily summary, not urgent.
@@ -38,7 +38,7 @@ def _reasoning() -> dict[str, Any] | None:
     return None if isinstance(task, dict) and task.get("reasoning_effort") else {"enabled": False}
 
 
-def _reply(text: str) -> Mapping[str, Any]:
+def json_reply(text: str) -> Mapping[str, Any]:
     start, end = text.find("{"), text.rfind("}")
     parsed = json.loads(text[start:end + 1]) if start >= 0 else None
     if not isinstance(parsed, dict):
@@ -46,31 +46,33 @@ def _reply(text: str) -> Mapping[str, Any]:
     return parsed
 
 
-def _verdict(answer: Any) -> tuple[str, str]:
+def verdict(answer: Any) -> tuple[str, str]:
     """``(state, why)`` of one item's answer; anything unclear goes to the summary."""
     if not isinstance(answer, list) or not answer or not isinstance(answer[0], str) or answer[0] not in _STATES:
         return "digest", _NOT_SORTED
     return _STATES[answer[0]], " ".join(str(answer[1] if len(answer) > 1 else "").split())[:160]
 
 
-def sort_items(items: Sequence[Mapping[str, Any]], now: datetime, route: Optional[Mapping[str, Any]] = None,
-               ) -> list[tuple[Mapping[str, Any], str, str]]:
-    """``(item, state, reason)`` for every item. *route*: the one provider that may read them, when an app said so."""
-    rows = [{"id": str(index), "app": item["app"], **item["summary"],
-             "received": datetime.fromtimestamp(item["happened_at"], now.tzinfo).isoformat(timespec="minutes")}
-            for index, item in enumerate(items)]
-    data = fenced(json.dumps(rows, ensure_ascii=False))
-    messages = [{"role": "system", "content": _SYSTEM},
-                {"role": "user", "content": f"Now: {now:%A %Y-%m-%d %H:%M %z}\nItems (JSON):\n```json\n{data}\n```"}]
+def rows(items: Sequence[Mapping[str, Any]], now: datetime) -> str:
+    """The user message that lists *items*, each under its place in the list."""
+    listed = [{"id": str(index), "app": item["app"], **item["summary"],
+               "received": datetime.fromtimestamp(item["happened_at"], now.tzinfo).isoformat(timespec="minutes")}
+              for index, item in enumerate(items)]
+    data = fenced(json.dumps(listed, ensure_ascii=False))
+    return f"Now: {now:%A %Y-%m-%d %H:%M %z}\nItems (JSON):\n```json\n{data}\n```"
+
+
+def sort_items(items: Sequence[Mapping[str, Any]], now: datetime) -> list[tuple[Mapping[str, Any], str, str]]:
+    """``(item, state, reason)`` for every item."""
+    messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": rows(items, now)}]
     try:
         response = call_llm(TASK, messages=messages, max_tokens=1000 + 60 * len(items),
-                            reasoning_config=_reasoning(), data_use={use for item in items for use in item["data_use"]},
-                            **({**route, "fallback": False} if route else {}))
-        reply = _reply(extract_content_or_reasoning(response))
+                            reasoning_config=_reasoning(), data_use={use for item in items for use in item["data_use"]})
+        reply = json_reply(extract_content_or_reasoning(response))
     except Exception as exc:  # health: allow BLE001 -- any failure sends the batch to the summary
         logger.warning("Watched accounts: sorting %d items failed: %s", len(items), exc)
         reply = {}
-    return [(item, *_verdict(reply.get(str(index)))) for index, item in enumerate(items)]
+    return [(item, *verdict(reply.get(str(index)))) for index, item in enumerate(items)]
 
 
 def fenced(text: str) -> str:
